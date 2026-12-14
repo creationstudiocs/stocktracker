@@ -1,0 +1,341 @@
+"""Streamlit dashboard for Morocco jersey shipments.
+
+Run with: streamlit run app.py
+Dependencies: streamlit, pandas, openpyxl
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+import re
+
+import pandas as pd
+import streamlit as st
+
+
+st.set_page_config(page_title="Morocco Shipment Tracker", page_icon="🇲🇦", layout="wide")
+
+COLUMNS = [
+	"no", "storage", "client", "jersey", "type/home", "type/away",
+	"type/third kit", "size/small", "size/medium", "size/large", "size/xl",
+	"size/xxl", "PRICE", "balance", "status", "description",
+]
+QUANTITY_COLUMNS = [
+	"type/home", "type/away", "type/third kit", "size/small", "size/medium",
+	"size/large", "size/xl", "size/xxl",
+]
+KIT_COLUMNS = ["type/home", "type/away", "type/third kit"]
+SIZE_COLUMNS = ["size/small", "size/medium", "size/large", "size/xl", "size/xxl"]
+NUMERIC_COLUMNS = QUANTITY_COLUMNS + ["PRICE", "balance"]
+PERIOD_FILES = {
+	"2026–2027": "morocco_shipment_20262027.csv",
+	"2027–2028": "morocco_shipment_20272028.csv",
+}
+
+
+def clean_header(value: object) -> str:
+	text = re.sub(r"\s+", " ", str(value or "")).strip().lower()
+	aliases = {"price": "PRICE", "no.": "no", "number": "no"}
+	return aliases.get(text, text)
+
+
+def normalize_frame(frame: pd.DataFrame | None) -> pd.DataFrame:
+	if frame is None:
+		return pd.DataFrame(columns=COLUMNS)
+	frame = frame.copy()
+	frame.columns = [clean_header(c) for c in frame.columns]
+	frame = frame.loc[:, ~pd.Index(frame.columns).duplicated()]
+	for column in COLUMNS:
+		if column not in frame.columns:
+			frame[column] = pd.NA
+	frame = frame[COLUMNS]
+	for column in NUMERIC_COLUMNS:
+		frame[column] = pd.to_numeric(frame[column], errors="coerce").fillna(0)
+	frame["no"] = pd.to_numeric(frame["no"], errors="coerce")
+	for column in ["storage", "client", "jersey", "status", "description"]:
+		frame[column] = frame[column].fillna("").astype(str)
+	return frame.reset_index(drop=True)
+
+
+def discover_files(root: Path) -> list[Path]:
+	found: list[Path] = []
+	ignored = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+	try:
+		for path in root.rglob("*"):
+			if any(part in ignored for part in path.parts):
+				continue
+			if path.is_file() and path.suffix.lower() in {".csv", ".xlsx", ".xlsm"}:
+				found.append(path)
+	except (OSError, PermissionError):
+		pass
+	return sorted(set(found), key=lambda p: str(p).lower())
+
+
+def load_source(path: Path | None = None, upload=None) -> tuple[pd.DataFrame, list[str], pd.DataFrame | None]:
+	formulas: list[str] = []
+	evaluated: pd.DataFrame | None = None
+	if upload is not None:
+		raw = upload.getvalue()
+		name = upload.name.lower()
+		if name.endswith(".csv"):
+			frame = pd.read_csv(BytesIO(raw))
+		elif name.endswith((".xlsx", ".xlsm")):
+			from openpyxl import load_workbook
+
+			formula_book = load_workbook(BytesIO(raw), data_only=False, read_only=True)
+			value_book = load_workbook(BytesIO(raw), data_only=True, read_only=True)
+			formula_sheet = formula_book.active
+			value_sheet = value_book[formula_sheet.title]
+			rows = list(formula_sheet.iter_rows(values_only=True))
+			value_rows = list(value_sheet.iter_rows(values_only=True))
+			if not rows:
+				return normalize_frame(None), formulas, None
+			headers = [clean_header(v) for v in rows[0]]
+			frame = pd.DataFrame(rows[1:], columns=headers)
+			evaluated = pd.DataFrame(value_rows[1:], columns=headers)
+			formulas = [f"{formula_sheet.title}!{cell.coordinate}: {cell.value}"
+						for row in formula_sheet.iter_rows()
+						for cell in row if isinstance(cell.value, str) and cell.value.startswith("=")]
+			formula_book.close()
+			value_book.close()
+		else:
+			raise ValueError("Please upload a CSV or Excel (.xlsx/.xlsm) file.")
+	elif path is not None and path.suffix.lower() == ".csv":
+		try:
+			frame = pd.read_csv(path, encoding="utf-8-sig")
+		except UnicodeDecodeError:
+			frame = pd.read_csv(path, encoding="latin-1")
+	elif path is not None and path.suffix.lower() in {".xlsx", ".xlsm"}:
+		from openpyxl import load_workbook
+
+		formula_book = load_workbook(path, data_only=False, read_only=True)
+		value_book = load_workbook(path, data_only=True, read_only=True)
+		formula_sheet = formula_book.active
+		value_sheet = value_book[formula_sheet.title]
+		rows = list(formula_sheet.iter_rows(values_only=True))
+		value_rows = list(value_sheet.iter_rows(values_only=True))
+		if not rows:
+			return normalize_frame(None), formulas, None
+		headers = [clean_header(v) for v in rows[0]]
+		frame = pd.DataFrame(rows[1:], columns=headers)
+		evaluated = pd.DataFrame(value_rows[1:], columns=headers)
+		formulas = [f"{formula_sheet.title}!{cell.coordinate}: {cell.value}"
+					for row in formula_sheet.iter_rows()
+					for cell in row if isinstance(cell.value, str) and cell.value.startswith("=")]
+		formula_book.close()
+		value_book.close()
+	else:
+		return normalize_frame(None), formulas, evaluated
+	return normalize_frame(frame), formulas, evaluated
+
+
+def normalized_storage(series: pd.Series) -> pd.Series:
+	values = series.fillna("").astype(str).str.strip().str.lower()
+	values = values.str.replace(r"\s+", " ", regex=True)
+	aliases = {
+		"in stock": "instock", "in-stock": "instock", "in  stock": "instock",
+		"not yet in stock": "not yet instock", "not-yet-instock": "not yet instock",
+		"out-of-stock": "out of stock",
+	}
+	return values.replace(aliases).replace("", "unspecified")
+
+
+def save_frame(frame: pd.DataFrame, path: Path) -> None:
+	path.parent.mkdir(parents=True, exist_ok=True)
+	clean = normalize_frame(frame)
+	if path.suffix.lower() == ".csv":
+		clean.to_csv(path, index=False)
+	elif path.suffix.lower() in {".xlsx", ".xlsm"}:
+		from openpyxl import Workbook, load_workbook
+
+		if path.exists():
+			book = load_workbook(path)
+			sheet = book.active
+			sheet.delete_rows(1, sheet.max_row)
+		else:
+			book = Workbook()
+			sheet = book.active
+			sheet.title = "Shipments"
+		sheet.append(COLUMNS)
+		for row in clean.itertuples(index=False, name=None):
+			sheet.append([None if pd.isna(value) else value for value in row])
+		book.save(path)
+		book.close()
+	else:
+		raise ValueError("The target must be a .csv, .xlsx, or .xlsm file.")
+
+
+def make_summary(frame: pd.DataFrame, target: Path) -> Path:
+	total_items = frame[QUANTITY_COLUMNS].apply(pd.to_numeric, errors="coerce").fillna(0).to_numpy().sum()
+	numeric_status = pd.to_numeric(frame["status"], errors="coerce").sum()
+	report_path = target.parent / "shipment_output_summary.md"
+	text = (
+		"# Morocco shipment summary\n\n"
+		f"Updated: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n\n"
+		f"- Shipment file: `{target.resolve()}`\n"
+		f"- Shipment rows: {len(frame)}\n"
+		f"- Total kit/size quantities: {total_items:g}\n"
+		f"- Total PRICE: {pd.to_numeric(frame['PRICE'], errors='coerce').fillna(0).sum():,.2f}\n"
+		f"- Total balance: {pd.to_numeric(frame['balance'], errors='coerce').fillna(0).sum():,.2f}\n"
+		f"- Numeric status total: {numeric_status:,.2f}\n\n"
+		f"[Open updated shipment file](file://{target.resolve().as_posix()})\n"
+	)
+	report_path.write_text(text, encoding="utf-8")
+	return report_path
+
+
+def form_row(next_no: int) -> dict:
+	with st.form("add_shipment", clear_on_submit=True):
+		st.subheader("Add shipment row")
+		a, b, c, d = st.columns(4)
+		storage = a.text_input("storage", placeholder="instock / delivered")
+		client = b.text_input("client")
+		jersey = c.text_input("jersey")
+		status = d.text_input("status", help="Text statuses are supported; numeric values are included in totals.")
+		values: dict = {"no": next_no, "storage": storage, "client": client, "jersey": jersey, "status": status}
+		for col, group in zip(st.columns(4), [KIT_COLUMNS[:2], [KIT_COLUMNS[2], SIZE_COLUMNS[0]], SIZE_COLUMNS[1:3], SIZE_COLUMNS[3:]]):
+			for name in group:
+				values[name] = col.number_input(name, min_value=0, step=1, value=0, key=f"new_{name}")
+		e, f, g = st.columns(3)
+		values["PRICE"] = e.number_input("PRICE", min_value=0.0, step=1.0, key="new_PRICE")
+		values["balance"] = f.number_input("balance", step=1.0, key="new_balance")
+		values["description"] = g.text_input("description")
+		submitted = st.form_submit_button("Add row and save", type="primary")
+	return values if submitted else {}
+
+
+st.title("🇲🇦 Morocco Jersey Shipment Tracker")
+st.caption("Manage shipment periods, edit rows, calculate live totals, and save a linked output report.")
+
+workspace = Path.cwd()
+script_dir = Path(__file__).resolve().parent
+files = sorted(set(discover_files(workspace) + discover_files(script_dir)))
+period = st.selectbox("Shipment period", list(PERIOD_FILES))
+expected = PERIOD_FILES[period]
+matching = [p for p in files if p.name.lower() == expected.lower()]
+default_file = matching[0] if matching else None
+file_options = ["Create / choose period file"] + [str(p) for p in files]
+default_index = file_options.index(str(default_file)) if default_file and str(default_file) in file_options else 0
+chosen = st.selectbox("Existing CSV / Excel file in workspace", file_options, index=default_index)
+upload = st.file_uploader("Or upload a shipment CSV / Excel file", type=["csv", "xlsx", "xlsm"])
+
+if upload is not None:
+	target_path = workspace / Path(upload.name).name
+	source_path = None
+elif chosen != file_options[0]:
+	source_path = Path(chosen)
+	target_path = source_path
+else:
+	source_path = default_file
+	target_path = default_file or (workspace / expected)
+
+try:
+	signature = f"{target_path}:{upload.name if upload else ''}:{upload.size if upload else ''}"
+	if st.session_state.get("source_signature") != signature or "shipments" not in st.session_state:
+		data, formula_list, evaluated_frame = load_source(source_path, upload)
+		st.session_state.shipments = data
+		st.session_state.formula_list = formula_list
+		st.session_state.evaluated_frame = evaluated_frame
+		st.session_state.source_signature = signature
+	else:
+		formula_list = st.session_state.get("formula_list", [])
+		evaluated_frame = st.session_state.get("evaluated_frame")
+
+	data = normalize_frame(st.session_state.shipments)
+	numeric_status = pd.to_numeric(data["status"], errors="coerce")
+	total_qty = data[QUANTITY_COLUMNS].apply(pd.to_numeric, errors="coerce").fillna(0).to_numpy().sum()
+	k1, k2, k3, k4, k5 = st.columns(5)
+	k1.metric("Shipment rows", f"{len(data):,}")
+	k2.metric("Kit / size quantity", f"{total_qty:,.0f}")
+	k3.metric("Total PRICE", f"{data['PRICE'].sum():,.2f}")
+	k4.metric("Total balance", f"{data['balance'].sum():,.2f}")
+	k5.metric("Numeric status total", f"{numeric_status.sum():,.2f}")
+
+	st.subheader("Shipment entries (editable)")
+	edited = st.data_editor(
+		data, num_rows="dynamic", use_container_width=True, hide_index=True,
+		column_config={"no": st.column_config.NumberColumn("no", disabled=True)},
+		key="shipment_editor",
+	)
+	if st.button("Save table edits and update calculations", type="primary"):
+		edited = normalize_frame(edited)
+		st.session_state.shipments = edited
+		save_frame(edited, target_path)
+		st.success(f"Saved {len(edited)} rows to {target_path}")
+		st.rerun()
+
+	current = normalize_frame(st.session_state.shipments)
+	present_numbers = pd.to_numeric(current["no"], errors="coerce").dropna()
+	next_number = int(present_numbers.max()) + 1 if not present_numbers.empty else 1
+	new_row = form_row(next_number)
+	if new_row:
+		current = pd.concat([current, pd.DataFrame([new_row])], ignore_index=True)
+		current["no"] = pd.to_numeric(current["no"], errors="coerce")
+		st.session_state.shipments = normalize_frame(current)
+		save_frame(st.session_state.shipments, target_path)
+		st.success(f"Added row {next_number} and saved to {target_path}")
+		st.rerun()
+
+	st.subheader("Shipment breakdowns")
+	left, right = st.columns(2)
+	with left:
+		st.markdown("**By client**")
+		client_table = current.assign(_qty=current[QUANTITY_COLUMNS].sum(axis=1)).groupby("client", dropna=False).agg(
+			shipments=("no", "count"), quantity=("_qty", "sum"), PRICE=("PRICE", "sum"), balance=("balance", "sum")
+		).reset_index()
+		st.dataframe(client_table, use_container_width=True, hide_index=True)
+		st.markdown("**By storage status** (whitespace and casing normalized)")
+		storage_table = current.assign(storage_normalized=normalized_storage(current["storage"]),
+									   quantity=current[QUANTITY_COLUMNS].sum(axis=1)).groupby("storage_normalized").agg(
+			shipments=("no", "count"), quantity=("quantity", "sum")
+		).reset_index()
+		st.dataframe(storage_table, use_container_width=True, hide_index=True)
+	with right:
+		st.markdown("**By kit type**")
+		kit_table = pd.DataFrame({"kit type": KIT_COLUMNS, "quantity": [current[c].sum() for c in KIT_COLUMNS]})
+		st.dataframe(kit_table, use_container_width=True, hide_index=True)
+		st.markdown("**By size**")
+		size_table = pd.DataFrame({"size": SIZE_COLUMNS, "quantity": [current[c].sum() for c in SIZE_COLUMNS]})
+		st.dataframe(size_table, use_container_width=True, hide_index=True)
+
+	st.markdown("**Status values**")
+	status_text = current["status"].fillna("").astype(str).str.strip().str.lower()
+	status_table = pd.DataFrame({"status": status_text, "balance": current["balance"]}).groupby("status", dropna=False).agg(
+		rows=("balance", "size"), balance=("balance", "sum")
+	).reset_index()
+	st.dataframe(status_table, use_container_width=True, hide_index=True)
+	st.caption("Text statuses such as paid, unpaid, paid in Morocco, and paid in Zambia remain labels; only numeric status cells contribute to the numeric status KPI. Credit/adjustment rows can be entered with negative PRICE or balance values.")
+
+	with st.expander("Excel formula inspection"):
+		if formula_list:
+			st.write(f"Found {len(formula_list)} formula cell(s). Cached evaluated values were also loaded when available.")
+			st.code("\n".join(formula_list[:200]))
+			if len(formula_list) > 200:
+				st.caption("Showing first 200 formulas.")
+			st.info("The dashboard calculates quantity, PRICE, balance, and numeric status totals from the loaded rows in Python, matching the corresponding spreadsheet aggregates.")
+		else:
+			st.write("No Excel formulas found, or the selected source is CSV.")
+		if evaluated_frame is not None:
+			st.caption(f"Loaded {len(evaluated_frame)} cached-value rows alongside formula cells.")
+
+	st.divider()
+	if st.button("Update output summary", type="primary"):
+		current = normalize_frame(st.session_state.shipments)
+		save_frame(current, target_path)
+		report_path = make_summary(current, target_path)
+		st.session_state.report_path = str(report_path)
+	report_path = Path(st.session_state.report_path) if st.session_state.get("report_path") else None
+	st.markdown("### Output Link")
+	st.markdown(f"[Open / download updated shipment file: `{target_path.resolve()}`](file://{target_path.resolve().as_posix()})")
+	if report_path and report_path.exists():
+		st.markdown(f"[Open summary report: `{report_path.resolve()}`](file://{report_path.resolve().as_posix()})")
+	else:
+		st.caption("Select ‘Update output summary’ to create the linked Markdown report.")
+
+	st.download_button("Download requirements.txt", "streamlit\npandas\nopenpyxl\n", file_name="requirements.txt", mime="text/plain")
+	st.caption("Run instructions: install the requirements above, then run `streamlit run app.py`.")
+except Exception as exc:
+	st.error(f"Could not load or save this shipment file: {exc}")
+	st.info("Check that the file is a valid CSV/XLSX and that the workspace folder is writable. Excel support requires openpyxl.")
